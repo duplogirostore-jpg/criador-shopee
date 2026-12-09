@@ -101,6 +101,8 @@ def run(sql, args=(), fetch=False):
 def init_db():
     run("CREATE TABLE IF NOT EXISTS cria_kv (k TEXT PRIMARY KEY, v TEXT)")
     run("CREATE TABLE IF NOT EXISTS cria_cand (sku TEXT PRIMARY KEY, data TEXT, status TEXT, msg TEXT, updated TEXT)")
+    run("CREATE TABLE IF NOT EXISTS dre_ped (id TEXT PRIMARY KEY, dia TEXT, sit TEXT, data TEXT)")
+    run("CREATE TABLE IF NOT EXISTS dre_doc (k TEXT PRIMARY KEY, dia TEXT, data TEXT)")
 
 
 def kv_get(k, default=None):
@@ -678,7 +680,7 @@ def _new_job():
     return {"running": False, "kind": "", "msg": "", "done": 0, "total": 0, "log": []}
 
 
-JOBS = {"analisar": _new_job(), "enviar": _new_job(), "sync": _new_job(), "full": _new_job(), "conf": _new_job()}
+JOBS = {"analisar": _new_job(), "enviar": _new_job(), "sync": _new_job(), "full": _new_job(), "conf": _new_job(), "dre": _new_job()}
 JOB_LOCK = threading.Lock()
 _tl = threading.local()
 
@@ -1162,6 +1164,345 @@ def job_enviar(skus):
 
 
 # ----------------------------------------------------------------------------
+# Lucratividade: DRE do dia e do mês (dados do Bling conectado)
+#   Custo de cada item = preço da COMPRA mais próxima da venda (pedido de compra
+#   ou NF de entrada, dentro da janela de dias). Sem compra: custo do cadastro.
+# ----------------------------------------------------------------------------
+DRE_DEF = {"imposto": 7.2, "embalagem": 2.0, "janela_compra": 30, "lojas": {}, "lojas_fora": []}
+DESP_PADRAO = [["Pró-labore", 0], ["INSS", 0], ["Aluguel", 300], ["Bling", 185], ["Claude", 100],
+               ["Mercado Turbo", 100], ["Contabilidade", 337], ["Ads Mercado Livre", 0], ["Ads Shopee", 0],
+               ["Outras", 0]]
+NF_FORA = (2, 4, 9)   # NF cancelada, rejeitada, denegada
+
+
+def dre_cfg():
+    c = dict(DRE_DEF)
+    c.update(kv_get("dre_cfg", {}) or {})
+    return c
+
+
+def bl_lista(path, params):
+    """Todas as páginas de uma listagem do Bling."""
+    out, pag = [], 1
+    while pag < 200:
+        p = dict(params)
+        p.update(pagina=pag, limite=100)
+        code, r = bl_get(path, p)
+        if code != 200:
+            raise RuntimeError(f"Bling {path} respondeu {code}: {str(r)[:160]}")
+        d = r.get("data") or []
+        out += d
+        if len(d) < 100:
+            break
+        pag += 1
+    return out
+
+
+def _dia(s):
+    return str(s or "")[:10]
+
+
+def dre_resumo_doc(tp, d):
+    """Pedido de compra (pc) ou NF de entrada (nf) reduzido ao que importa para custo."""
+    lin, soma = [], 0.0
+    for it in d.get("itens") or []:
+        q = float(it.get("quantidade") or 0)
+        v = float(it.get("valor") or 0)
+        if q <= 0:
+            continue
+        prod = it.get("produto") or {}
+        cod = str(prod.get("codigo") or it.get("codigo") or "").strip()
+        lin.append([cod, prod.get("id"), v, q])
+        soma += v * q
+    if tp == "pc":
+        tot = float(d.get("total") or 0)
+        dia = _dia(d.get("data"))
+        canc = (d.get("situacao") or {}).get("valor") == 2
+        fin = 1
+        forn = (d.get("fornecedor") or {}).get("nome") or ""
+    else:
+        tot = float(d.get("valorNota") or 0)
+        dia = _dia(d.get("dataEmissao") or d.get("dataOperacao"))
+        canc = d.get("situacao") in NF_FORA
+        fin = int(d.get("finalidade") or 1)
+        forn = (d.get("contato") or {}).get("nome") or ""
+    # IPI, frete e despesas da nota entram no custo de forma proporcional
+    fator = tot / soma if soma and tot and 0.8 < tot / soma < 1.6 else 1.0
+    return {"tp": tp, "dia": dia, "canc": canc, "fin": fin, "num": d.get("numero"), "forn": forn,
+            "total": tot, "lin": [[c, p, round(v * fator, 4), q] for c, p, v, q in lin]}
+
+
+def dre_compras(ini, fim):
+    """Pedidos de compra e NFs de entrada do período (detalhe fica guardado no banco)."""
+    docs = []
+    try:
+        docs += [("pc", x) for x in bl_lista("/pedidos/compras", {"dataInicial": ini, "dataFinal": fim})]
+    except Exception as e:
+        jlog(f"Pedidos de compra: {e}"[:200])
+    try:
+        docs += [("nf", x) for x in bl_lista("/nfe", {"tipo": 0, "dataEmissaoInicial": ini + " 00:00:00",
+                                                     "dataEmissaoFinal": fim + " 23:59:59"})]
+    except Exception as e:
+        jlog(f"NFs de entrada: {e}"[:200])
+    out, novos = [], 0
+    for tp, x in docs:
+        k = f"{tp}{x['id']}"
+        row = run("SELECT data FROM dre_doc WHERE k=?", (k,), True)
+        if row:
+            out.append(json.loads(row[0][0]))
+            continue
+        code, r = bl_get(("/pedidos/compras/" if tp == "pc" else "/nfe/") + str(x["id"]))
+        if code != 200:
+            continue
+        d = dre_resumo_doc(tp, r.get("data") or {})
+        run("DELETE FROM dre_doc WHERE k=?", (k,))
+        run("INSERT INTO dre_doc (k, dia, data) VALUES (?,?,?)", (k, d["dia"], json.dumps(d)))
+        out.append(d)
+        novos += 1
+        if novos % 20 == 0:
+            jlog(f"Compras: {novos} documentos novos lidos")
+    jlog(f"Compras: {len(out)} documentos no período ({novos} novos)")
+    return out
+
+
+def _partes(cod):
+    """Códigos que podem ser necessários para custear um SKU: kit (A-B-C) e pacote (X10/X2)."""
+    out = {cod}
+    if "-" in cod:
+        out |= {p.strip() for p in cod.split("-") if p.strip()}
+    for c in list(out):
+        m = re.match(r"^(.+?)X(\d+)$", c, re.I)
+        if m:
+            out.add(m.group(1))
+    return out
+
+
+def dre_cadastro(codes):
+    """Custo do cadastro no Bling (fallback quando não há compra)."""
+    out, codes = {}, sorted({c for c in codes if c})
+    for i in range(0, len(codes), 50):
+        code, r = bl_get("/produtos", {"codigos[]": codes[i:i + 50], "criterio": 5, "limite": 100})
+        if code != 200:
+            continue
+        for it in r.get("data") or []:
+            v = float(it.get("precoCusto") or 0)
+            if v > 0:
+                out[norm(it.get("codigo"))] = v
+    return out
+
+
+class Custos:
+    def __init__(self, docs, janela, cad=None):
+        self.jan, self.cad, self.idx = int(janela), cad or {}, {}
+        for d in docs:
+            if d.get("canc") or d.get("fin") == 4 or not d.get("dia"):
+                continue
+            nome = ("Compra " if d["tp"] == "pc" else "NF ") + d["dia"][8:10] + "/" + d["dia"][5:7]
+            for c, p, v, q in d["lin"]:
+                if v <= 0:
+                    continue
+                for key in ([f"#{p}"] if p else []) + ([norm(c)] if c else []):
+                    self.idx.setdefault(key, []).append((d["dia"], v, nome))
+
+    def compra(self, cod, pid, dia):
+        lst = (self.idx.get(f"#{pid}") if pid else None) or self.idx.get(norm(cod))
+        if not lst:
+            return None
+        d0 = datetime.strptime(dia, "%Y-%m-%d")
+        best = None
+        for dd, v, nome in lst:
+            try:
+                diff = (datetime.strptime(dd, "%Y-%m-%d") - d0).days
+            except ValueError:
+                continue
+            if abs(diff) > self.jan:
+                continue
+            score = (abs(diff), 0 if diff >= 0 else 1)   # empate: vale a compra feita depois da venda
+            if best is None or score < best[0]:
+                best = (score, v, nome)
+        return (best[1], best[2]) if best else None
+
+    def cadastro(self, cod):
+        v = self.cad.get(norm(cod))
+        return (v, "Cadastro") if v else (None, "Sem custo")
+
+    def resolve(self, cod, pid, dia, nivel=0):
+        cod = str(cod or "").strip()
+        r = self.compra(cod, pid, dia)
+        if r:
+            return r
+        if nivel == 0 and "-" in cod:
+            tot, fontes = 0.0, set()
+            for p in [x.strip() for x in cod.split("-") if x.strip()]:
+                c, f = self.resolve(p, None, dia, 1)
+                if c is None:
+                    return self.cadastro(cod)
+                tot += c
+                fontes.add(f.split()[0])
+            return tot, "Kit (" + "/".join(sorted(fontes)) + ")"
+        m = re.match(r"^(.+?)X(\d+)$", cod, re.I)
+        if m and nivel < 2:
+            c, f = self.resolve(m.group(1), None, dia, nivel + 1)
+            if c is not None:
+                return c * int(m.group(2)), f"{f} x{m.group(2)}"
+        return self.cadastro(cod)
+
+
+def dre_resumo_ped(d):
+    tx = d.get("taxas") or {}
+    return {"id": d.get("id"), "num": d.get("numero"), "nloja": d.get("numeroLoja") or "",
+            "loja": str((d.get("loja") or {}).get("id") or 0), "dia": _dia(d.get("data")),
+            "total": float(d.get("total") or 0), "com": float(tx.get("taxaComissao") or 0),
+            "frete": float(tx.get("custoFrete") or 0), "sit": (d.get("situacao") or {}).get("valor"),
+            "cli": ((d.get("contato") or {}).get("nome") or "")[:40],
+            "itens": [[str(it.get("codigo") or "").strip(), (it.get("produto") or {}).get("id"),
+                       float(it.get("quantidade") or 0), str(it.get("descricao") or "")[:70]]
+                      for it in d.get("itens") or []]}
+
+
+def dre_pedidos(ini, fim):
+    """Pedidos de venda do período; o detalhe só é lido de novo se a situação mudar."""
+    lst = bl_lista("/pedidos/vendas", {"dataInicial": ini, "dataFinal": fim})
+    J()["total"] = len(lst)
+    jlog(f"{len(lst)} pedidos de venda no período")
+    out = []
+    for x in lst:
+        sid, sit = str(x["id"]), json.dumps(x.get("situacao") or {}, sort_keys=True)
+        row = run("SELECT sit, data FROM dre_ped WHERE id=?", (sid,), True)
+        if row and row[0][0] == sit:
+            out.append(json.loads(row[0][1]))
+        else:
+            code, r = bl_get(f"/pedidos/vendas/{sid}")
+            if code == 200:
+                d = dre_resumo_ped(r.get("data") or {})
+                run("DELETE FROM dre_ped WHERE id=?", (sid,))
+                run("INSERT INTO dre_ped (id, dia, sit, data) VALUES (?,?,?,?)", (sid, d["dia"], sit, json.dumps(d)))
+                out.append(d)
+        J()["done"] += 1
+        if J()["done"] % 25 == 0:
+            jlog(f"Pedidos lidos: {J()['done']} de {J()['total']}")
+    return [p for p in out if p.get("sit") != 2]   # 2 = cancelado
+
+
+def dre_montar_custos(ini, fim, codes, cfg):
+    jan = int(cfg["janela_compra"])
+    a = (datetime.strptime(ini, "%Y-%m-%d") - timedelta(days=jan)).strftime("%Y-%m-%d")
+    b = min(datetime.strptime(fim, "%Y-%m-%d") + timedelta(days=jan), datetime.now()).strftime("%Y-%m-%d")
+    docs = dre_compras(a, b)
+    todos = set()
+    for c in codes:
+        todos |= _partes(c)
+    return Custos(docs, jan, dre_cadastro(list(todos))), docs
+
+
+def dre_linha(p, C, cfg):
+    custo, fontes, falta, est = 0.0, [], False, False
+    for cod, pid, q, desc in p["itens"]:
+        c, f = C.resolve(cod, pid, p["dia"])
+        if c is None:
+            falta, c = True, 0.0
+        elif f.startswith("Cadastro") or "Cadastro" in f:
+            est = True
+        custo += c * q
+        fontes.append(f"{cod} x{q:g}: {f}" + (f" R$ {c:.2f}" if c else ""))
+    emb = float(cfg["embalagem"]) if p["itens"] else 0.0
+    imp = p["total"] * float(cfg["imposto"]) / 100
+    sobra = p["total"] - p["com"] - p["frete"] - custo - emb - imp
+    return {"num": p["num"], "nloja": p["nloja"], "loja": p["loja"], "dia": p["dia"], "cli": p["cli"],
+            "total": round(p["total"], 2), "com": round(p["com"], 2), "frete": round(p["frete"], 2),
+            "custo": round(custo, 2), "emb": round(emb, 2), "imp": round(imp, 2), "sobra": round(sobra, 2),
+            "pct": round(sobra / p["total"] * 100, 1) if p["total"] else 0, "fontes": " | ".join(fontes),
+            "falta": falta, "est": est, "item": (p["itens"][0][3] if p["itens"] else "")}
+
+
+def _soma(ls):
+    k = ("total", "com", "frete", "custo", "emb", "imp", "sobra")
+    s = {x: round(sum(l[x] for l in ls), 2) for x in k}
+    s["n"] = len(ls)
+    s["pct"] = round(s["sobra"] / s["total"] * 100, 1) if s["total"] else 0
+    s["falta"] = sum(1 for l in ls if l["falta"])
+    s["est"] = sum(1 for l in ls if l["est"])
+    return s
+
+
+def job_dre_dia(dia):
+    cfg = dre_cfg()
+    peds = dre_pedidos(dia, dia)
+    C, _ = dre_montar_custos(dia, dia, [i[0] for p in peds for i in p["itens"]], cfg)
+    lojas = sorted({p["loja"] for p in peds})
+    linhas = [dre_linha(p, C, cfg) for p in peds]
+    dentro = [l for l in linhas if l["loja"] not in cfg["lojas_fora"]]
+    kv_set("dre_dia_" + dia, {"quando": now(), "dia": dia, "linhas": linhas, "tot": _soma(dentro), "lojas": lojas})
+    jlog(f"DRE do dia {dia}: {len(dentro)} pedidos")
+
+
+def job_dre_mes(mes):
+    cfg = dre_cfg()
+    ini = mes + "-01"
+    y, m = int(mes[:4]), int(mes[5:7])
+    fim_dt = (datetime(y + (m == 12), m % 12 + 1, 1) - timedelta(days=1))
+    fim = min(fim_dt, datetime.now()).strftime("%Y-%m-%d")
+    peds = dre_pedidos(ini, fim)
+    C, docs = dre_montar_custos(ini, fim, [i[0] for p in peds for i in p["itens"]], cfg)
+    linhas = [dre_linha(p, C, cfg) for p in peds]
+    dentro = [l for l in linhas if l["loja"] not in cfg["lojas_fora"]]
+    por_loja, por_dia = {}, {}
+    for l in linhas:
+        por_loja.setdefault(l["loja"], []).append(l)
+    for l in dentro:
+        por_dia.setdefault(l["dia"], []).append(l)
+    # compras e devoluções do mês (para a visão de caixa)
+    no_mes = [d for d in docs if not d.get("canc") and ini <= (d.get("dia") or "") <= fim]
+    compras = round(sum(d["total"] for d in no_mes if d["tp"] == "pc"), 2)
+    nf_ent = round(sum(d["total"] for d in no_mes if d["tp"] == "nf" and d["fin"] != 4), 2)
+    devol = round(sum(d["total"] for d in no_mes if d["tp"] == "nf" and d["fin"] == 4), 2)
+    jlog("Lendo contas a pagar em aberto no Bling...")
+    pagar = dre_pagar()
+    kv_set("dre_mes_" + mes, {
+        "quando": now(), "mes": mes, "ate": fim, "tot": _soma(dentro),
+        "lojas": {k: _soma(v) for k, v in por_loja.items()},
+        "dias": [dict(_soma(v), dia=k) for k, v in sorted(por_dia.items())],
+        "piores": sorted(dentro, key=lambda l: l["sobra"])[:40],
+        "sem_custo": [l for l in dentro if l["falta"]][:60],
+        "compras_pc": compras, "compras_nf": nf_ent, "devol_nf": devol, "pagar": pagar})
+    jlog(f"DRE de {mes}: {len(dentro)} pedidos")
+
+
+def dre_pagar():
+    """Contas a pagar em aberto no Bling, agrupadas pelo mês de vencimento."""
+    try:
+        lst = bl_lista("/contas/pagar", {"situacoes[]": [1, 3]})
+    except Exception as e:
+        return {"erro": str(e)[:200], "meses": [], "total": 0}
+    by = {}
+    for x in lst:
+        k = str(x.get("vencimento") or "")[:7] or "sem data"
+        by[k] = by.get(k, 0) + float(x.get("valor") or 0)
+    return {"meses": [[k, round(v, 2)] for k, v in sorted(by.items())], "total": round(sum(by.values()), 2)}
+
+
+def dre_valor_full(itens):
+    """Valor do estoque no Full a custo (última compra conhecida; senão cadastro)."""
+    cfg = dre_cfg()
+    docs = [json.loads(r[0]) for r in run("SELECT data FROM dre_doc", (), True)]
+    hoje = datetime.now().strftime("%Y-%m-%d")
+    todos = set()
+    for s in itens:
+        todos |= _partes(s)
+    C = Custos(docs, 3650, dre_cadastro(list(todos)))
+    tot, sem, linhas = 0.0, [], []
+    for sku, q in itens.items():
+        c, f = C.resolve(sku, None, hoje)
+        if c is None:
+            sem.append(sku)
+            continue
+        tot += c * q
+        linhas.append([sku, q, round(c, 2), f])
+    return {"valor": round(tot, 2), "skus": len(itens), "unidades": sum(itens.values()), "sem_custo": sem,
+            "quando": now()}
+
+
+# ----------------------------------------------------------------------------
 # Rotas
 # ----------------------------------------------------------------------------
 @app.before_request
@@ -1259,7 +1600,7 @@ def api_state():
     return jsonify({
         "conn": {"shopee": bool(kv_get("shopee_tok")), "ml": bool(kv_get("ml_tok")), "bling": bool(kv_get("bling_tok"))},
         "cfg_ok": {"shopee": bool(SHOPEE_PID and SHOPEE_KEY), "ml": bool(ML_ID and ML_SECRET), "bling": bool(BLING_ID and BLING_SECRET)},
-        "settings": settings(), "dry": dry_run_on(), "job": JOBS["analisar"], "job_send": JOBS["enviar"], "job_sync": JOBS["sync"], "job_full": JOBS["full"], "job_conf": JOBS["conf"], "full_quando": _full_quando(), "cands": cands, "max_lote": MAX_LOTE})
+        "settings": settings(), "dry": dry_run_on(), "job": JOBS["analisar"], "job_send": JOBS["enviar"], "job_sync": JOBS["sync"], "job_full": JOBS["full"], "job_conf": JOBS["conf"], "job_dre": JOBS["dre"], "full_quando": _full_quando(), "cands": cands, "max_lote": MAX_LOTE})
 
 
 @app.route("/api/settings", methods=["POST"])
@@ -1467,6 +1808,107 @@ def api_conf_run():
     return jsonify({"ok": True})
 
 
+def _mes_ant(mes):
+    y, m = int(mes[:4]), int(mes[5:7])
+    return f"{y - (m == 1)}-{(m - 2) % 12 + 1:02d}"
+
+
+@app.route("/api/dre/dia")
+def api_dre_dia():
+    d = request.args.get("d", "")
+    return jsonify({"res": kv_get("dre_dia_" + d), "cfg": dre_cfg()})
+
+
+@app.route("/api/dre/dia/run", methods=["POST"])
+def api_dre_dia_run():
+    d = str((request.get_json(force=True) or {}).get("d", ""))
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", d):
+        return jsonify({"erro": "Data inválida"}), 400
+    if not start_job("dre", job_dre_dia, d):
+        return jsonify({"erro": "Já existe um cálculo de DRE em andamento"}), 409
+    return jsonify({"ok": True})
+
+
+@app.route("/api/dre/mes")
+def api_dre_mes():
+    m = request.args.get("m", "")
+    return jsonify({"res": kv_get("dre_mes_" + m), "desp": kv_get("dre_desp_" + m),
+                    "desp_ant": kv_get("dre_desp_" + _mes_ant(m)) if re.match(r"^\d{4}-\d{2}$", m) else None,
+                    "pat": kv_get("dre_pat_" + m), "pat_ant": kv_get("dre_pat_" + _mes_ant(m)) if re.match(r"^\d{4}-\d{2}$", m) else None,
+                    "full": kv_get("dre_full"), "cfg": dre_cfg(), "padrao": DESP_PADRAO})
+
+
+@app.route("/api/dre/mes/run", methods=["POST"])
+def api_dre_mes_run():
+    m = str((request.get_json(force=True) or {}).get("m", ""))
+    if not re.match(r"^\d{4}-\d{2}$", m):
+        return jsonify({"erro": "Mês inválido"}), 400
+    if not start_job("dre", job_dre_mes, m):
+        return jsonify({"erro": "Já existe um cálculo de DRE em andamento"}), 409
+    return jsonify({"ok": True})
+
+
+def _num(v):
+    try:
+        return round(float(str(v).replace(".", "").replace(",", ".")) if isinstance(v, str) and "," in str(v)
+                     else float(v or 0), 2)
+    except Exception:
+        return 0.0
+
+
+@app.route("/api/dre/desp", methods=["POST"])
+def api_dre_desp():
+    j = request.get_json(force=True) or {}
+    m = str(j.get("m", ""))
+    itens = [[str(n)[:40], _num(v)] for n, v in (j.get("itens") or []) if str(n).strip()]
+    kv_set("dre_desp_" + m, {"itens": itens, "das": _num(j.get("das")), "devol": _num(j.get("devol")),
+                             "lucro": _num(j.get("lucro"))})
+    return jsonify({"ok": True})
+
+
+@app.route("/api/dre/pat", methods=["POST"])
+def api_dre_pat():
+    j = request.get_json(force=True) or {}
+    m = str(j.get("m", ""))
+    campos = {k: _num(v) for k, v in (j.get("campos") or {}).items()}
+    kv_set("dre_pat_" + m, campos)
+    return jsonify({"ok": True})
+
+
+@app.route("/api/dre/cfg", methods=["POST"])
+def api_dre_cfg():
+    j = request.get_json(force=True) or {}
+    c = dre_cfg()
+    for k in ("imposto", "embalagem"):
+        if k in j:
+            c[k] = _num(j[k])
+    if "janela_compra" in j:
+        c["janela_compra"] = max(1, int(_num(j["janela_compra"])))
+    if "lojas" in j:
+        c["lojas"] = {str(k): str(v)[:40] for k, v in (j.get("lojas") or {}).items()}
+    if "lojas_fora" in j:
+        c["lojas_fora"] = [str(x) for x in j.get("lojas_fora") or []]
+    kv_set("dre_cfg", c)
+    return jsonify({"ok": True})
+
+
+@app.route("/api/dre/full", methods=["POST"])
+def api_dre_full():
+    itens = {}
+    for k, v in ((request.get_json(force=True) or {}).get("itens") or {}).items():
+        q = _num(v)
+        if q > 0 and str(k).strip():
+            itens[str(k).strip()] = q
+    if not itens:
+        return jsonify({"erro": "Não achei SKUs com unidades no arquivo"}), 400
+    try:
+        r = dre_valor_full(itens)
+    except Exception as e:
+        return jsonify({"erro": str(e)[:200]}), 500
+    kv_set("dre_full", r)
+    return jsonify(r)
+
+
 @app.route("/api/analyze", methods=["POST"])
 def api_analyze():
     if not start_job("analisar", job_analisar):
@@ -1540,7 +1982,7 @@ input[type=text],input[type=number],textarea,select{width:100%;font:inherit;padd
 </style></head><body>
 <header><div class="top">
 <div class="brand"><span class="logo"></span>Criador de anúncios</div>
-<nav><button id="t-anuncios" onclick="go('anuncios')">Anúncios</button><button id="t-conexoes" onclick="go('conexoes')">Conexões</button><button id="t-full" onclick="go('full')">Reposição Full</button><button id="t-regras" onclick="go('regras')">Regras de preço</button></nav>
+<nav><button id="t-anuncios" onclick="go('anuncios')">Anúncios</button><button id="t-conexoes" onclick="go('conexoes')">Conexões</button><button id="t-full" onclick="go('full')">Reposição Full</button><button id="t-dia" onclick="go('dia')">DRE do dia</button><button id="t-mes" onclick="go('mes')">DRE do mês</button><button id="t-regras" onclick="go('regras')">Regras de preço</button></nav>
 <span class="sp"></span><div class="dots" id="dots"></div><span id="modo"></span>
 </div></header>
 <main>
@@ -1571,6 +2013,46 @@ input[type=text],input[type=number],textarea,select{width:100%;font:inherit;padd
 <div class="tw"><table><thead><tr><th><input type="checkbox" onchange="selAll(this.checked)" aria-label="Marcar todos"></th><th>SKU</th><th>Título</th><th>MLBs</th><th class="n">Vendas 30d</th><th class="n">Último pedido</th><th class="n">Saldo Full</th><th class="n">Meta</th><th class="n">Sugerido</th><th class="n">Bling M3</th><th class="n">Enviar</th><th>Situação</th><th>Dados fiscais</th></tr></thead><tbody id="ftb"></tbody></table></div></div>
 <div class="card"><h2>Finalizar pedido</h2><div class="row"><input type="text" id="fped_nome" placeholder="Nome (ex.: Pedido 01)" style="width:210px"><input type="date" id="fped_data" style="width:170px"><button class="pri" onclick="finalizarPedido()">Finalizar e salvar no histórico</button></div>
 <p class="mut">Salva as quantidades da coluna Enviar. Depois elas aparecem em Último pedido.</p><div id="fhist"></div></div>
+</section>
+
+<section id="p-dia" hidden>
+<div class="card"><div class="row"><label style="margin:0">Dia</label><input type="date" id="ddia" style="width:170px" onchange="loadDia()"><button class="pri" id="bDia" onclick="runDia()">Calcular dia</button><button onclick="mudaDia(-1)">◀ Anterior</button><button onclick="mudaDia(1)">Próximo ▶</button><span id="dmsg" class="mut"></span><span id="dquando" class="mut" style="margin-left:auto"></span></div>
+<div class="bar"><i id="dprog"></i></div>
+<p class="mut" style="margin:0">Cada pedido: entrou − comissão − frete − custo da compra − embalagem − imposto = sobrou. Ads e custos fixos ficam no DRE do mês.</p></div>
+<div class="tiles" id="dtiles"></div>
+<div class="card"><div class="row" style="margin-bottom:12px"><h2 style="margin:0;margin-right:auto">Pedidos do dia</h2>
+<select id="dord" onchange="drawDia()" style="width:auto"><option value="num">Ordem: pedido</option><option value="sobra">Menor sobra primeiro</option><option value="pct">Menor % primeiro</option><option value="total">Maior venda</option></select>
+<select id="dloja" onchange="drawDia()" style="width:auto"></select><span class="tag" id="dcont"></span></div>
+<div class="tw"><table><thead><tr><th>Pedido</th><th>Loja</th><th>Produto</th><th class="n">Entrou</th><th class="n">Comissão</th><th class="n">Frete</th><th class="n">Custo</th><th class="n">Emb.</th><th class="n">Imposto</th><th class="n">Sobrou</th><th class="n">%</th><th>Custo veio de</th></tr></thead><tbody id="dtb"></tbody></table></div></div>
+<div class="card"><h2>Regras do DRE</h2><div class="grid">
+<div><label>Imposto sobre a venda (%)</label><input type="number" step="0.01" id="cimp"></div>
+<div><label>Embalagem por pedido (R$)</label><input type="number" step="0.01" id="cemb"></div>
+<div><label>Buscar compra até X dias antes/depois da venda</label><input type="number" step="1" id="cjan"></div></div>
+<h2 style="margin-top:16px">Lojas do Bling</h2><p class="mut">Dê nome a cada loja e desmarque as que não são da Duplo Giro (ficam fora dos totais).</p><div id="clojas" class="grid"></div>
+<div class="row" style="margin-top:12px"><button class="pri" onclick="salvaCfg()">Salvar regras</button><span class="mut">Depois clique em Calcular de novo para aplicar.</span></div></div>
+</section>
+
+<section id="p-mes" hidden>
+<div class="card"><div class="row"><label style="margin:0">Mês</label><input type="month" id="mmes" style="width:170px" onchange="loadMes()"><button class="pri" id="bMes" onclick="runMes()">Calcular mês</button><span id="mmsg" class="mut"></span><span id="mquando" class="mut" style="margin-left:auto"></span></div>
+<div class="bar"><i id="mprog"></i></div>
+<p class="mut" style="margin:0">A primeira vez de cada mês demora (lê todos os pedidos e compras). Depois fica guardado e só relê o que mudou.</p></div>
+<div class="tiles" id="mtiles"></div>
+<div class="card"><h2>DRE do mês</h2><div class="tw" style="max-height:none"><table style="min-width:0"><tbody id="mdre"></tbody></table></div></div>
+<div class="card"><h2>Despesas do mês</h2><div class="grid" id="mdesp"></div>
+<div class="grid" style="margin-top:12px"><div><label>Imposto real pago (guia do Simples/DAS). Se preencher, substitui o estimado</label><input type="number" step="0.01" id="mdas" oninput="drawMes()"></div>
+<div><label>Devoluções e reembolsos (extrato do Mercado Pago/Shopee)</label><input type="number" step="0.01" id="mdevol" oninput="drawMes()"></div>
+<div><label>Nova despesa</label><div class="row"><input type="text" id="mnova" placeholder="Nome" style="flex:1"><button onclick="addDesp()">Adicionar</button></div></div></div>
+<div class="row" style="margin-top:12px"><button class="pri" onclick="salvaDesp()">Salvar despesas</button><button onclick="copiaDesp()">Copiar do mês anterior</button><span id="mdmsg" class="mut"></span></div></div>
+<div class="card"><h2>Patrimônio da empresa no fim do mês</h2>
+<p class="mut">Tem − deve. Quanto o patrimônio cresceu de um mês para o outro é o que sobrou de verdade (mesmo que tenha virado estoque).</p>
+<div class="grid" id="mpat"></div>
+<div style="margin-top:12px"><label>Relatório de estoque do Full (Excel baixado do Mercado Livre)</label><div class="row"><input type="file" id="mfull" accept=".xlsx,.xls" onchange="lerFull(this)"><span id="mfmsg" class="mut"></span></div></div>
+<div class="row" style="margin-top:12px"><button class="pri" onclick="salvaPat()">Salvar patrimônio</button><span id="mpmsg" class="mut"></span></div>
+<div id="mpatres" style="margin-top:14px"></div></div>
+<div class="card"><h2>Contas a pagar em aberto (Bling)</h2><div id="mpagar"></div></div>
+<div class="card"><h2>Por loja</h2><div class="tw"><table><thead><tr><th>Loja</th><th class="n">Pedidos</th><th class="n">Entrou</th><th class="n">Taxas + frete</th><th class="n">Custo</th><th class="n">Sobrou</th><th class="n">%</th></tr></thead><tbody id="mloja"></tbody></table></div></div>
+<div class="card"><h2>Dia a dia</h2><div class="tw" style="max-height:360px"><table><thead><tr><th>Dia</th><th class="n">Pedidos</th><th class="n">Entrou</th><th class="n">Sobrou</th><th class="n">%</th></tr></thead><tbody id="mdias"></tbody></table></div></div>
+<div class="card"><h2>Pedidos que deram menos (ou prejuízo)</h2><div class="tw" style="max-height:360px"><table><thead><tr><th>Dia</th><th>Pedido</th><th>Produto</th><th class="n">Entrou</th><th class="n">Custo</th><th class="n">Sobrou</th><th class="n">%</th><th>Custo veio de</th></tr></thead><tbody id="mpiores"></tbody></table></div></div>
 </section>
 
 <section id="p-conexoes" hidden><div class="card"><h2>Conexões</h2><div id="conns"></div>
@@ -1606,12 +2088,12 @@ const NOMES={ml:'Mercado Livre (Duplo Giro)',bling:'Bling M3',shopee:'Shopee'};
 const SIT={pendente:['Pronto','ok'],bloqueado:['Bloqueado','warn'],sem_custo:['Sem custo','bad'],sem_foto:['Sem foto','bad'],sem_estoque:['Sem estoque','warn'],simulado:['Simulado','warn'],criado:['Criado','ok'],erro:['Erro','bad'],erro_preco:['Erro de preço','bad']};
 const PROB=['sem_custo','sem_foto','sem_estoque','bloqueado','erro','erro_preco'];
 const match=(c,f)=>f==='acima'?acima(c):f==='problemas'?PROB.includes(c.status):(!f||c.status===f);
-function go(t){tab=t;location.hash=t;if(t==='full')loadFull();draw()}
+function go(t){tab=t;location.hash=t;if(t==='full')loadFull();if(t==='dia')loadDia();if(t==='mes')loadMes();draw()}
 function setF(f){filt=f;draw()}
 async function load(){lastLoad=Date.now();const r=await fetch('/api/state');S=await r.json();draw();}
 function draw(){
  if(!S)return;
- ['anuncios','full','conexoes','regras'].forEach(t=>{$('p-'+t).hidden=tab!==t;$('t-'+t).classList.toggle('on',tab===t)});
+ ['anuncios','full','conexoes','regras','dia','mes'].forEach(t=>{$('p-'+t).hidden=tab!==t;$('t-'+t).classList.toggle('on',tab===t)});
  $('bar').hidden=tab!=='anuncios';
  $('modo').innerHTML=S.dry?'<span class="mode sim">Modo simulação: nada é criado</span>':'<span class="mode live">Modo real: cria na Shopee</span>';
  $('dots').innerHTML=Object.keys(NOMES).map(k=>`<span title="${NOMES[k]}"><i class="dot ${S.conn[k]?'ok':''}"></i>${k==='ml'?'ML':k==='bling'?'Bling':'Shopee'}</span>`).join('');
@@ -1633,6 +2115,7 @@ function draw(){
  const cj=S.job_conf;$('cmsg').textContent=cj.running?('Conferindo '+cj.done+' de '+cj.total+'...'):(cj.log.length?cj.msg:'');$('bConf').disabled=$('bConfFix').disabled=cj.running;
  if(cprev&&!cj.running)loadConf();cprev=cj.running;if(C===null){C={};loadConf()}
  $('bAn').disabled=a.running;
+ drawDreJob();
  const ordf={sku:(a,b)=>a.sku.localeCompare(b.sku),estoque:(a,b)=>(b.qtd||0)-(a.qtd||0),lucro:(a,b)=>(b.lucro||0)-(a.lucro||0),dif:(a,b)=>(a.dif==null)-(b.dif==null)||(a.dif||0)-(b.dif||0)};
  const all=S.cands.filter(c=>match(c,filt)).sort(ordf[$('ord').value]||ordf.sku),rows=all.slice(0,500);visAn=all;
  $('cont').textContent=all.length+' itens'+(all.length>500?' (mostrando 500)':'');
@@ -1729,10 +2212,106 @@ async function salvar(){
  const dim=$('dim_padrao').value.split(/[x,;\s]+/).filter(Boolean).map(Number);
  const j=await post('/api/settings',{lucro:$('lucro').value,promo:$('promo').value,imposto:$('imposto').value,piso:$('piso').value,alerta_acima_ml:$('alerta_acima_ml').value,dias_cobertura:$('dias_cobertura').value,bling_loja_id:$('bling_loja_id').value,prefixos:$('prefixos').value,categoria_id:$('categoria_id').value,peso_padrao:$('peso_padrao').value,dim_padrao:dim,atributos:$('atributos').value,criar_sem_estoque:$('criar_sem_estoque').checked});
  if(j.ok)load()}
+// ---------------- DRE ----------------
+let DD=null,DM=null,dprevRun=false;
+const pct=v=>v==null?'-':Number(v).toFixed(1).replace('.',',')+'%';
+const hoje=()=>{const d=new Date();d.setMinutes(d.getMinutes()-d.getTimezoneOffset());return d.toISOString().slice(0,10)};
+const nomeLoja=id=>((DD&&DD.cfg)||(DM&&DM.cfg)||{lojas:{}}).lojas[id]||('Loja '+id);
+const corPct=v=>v<0?'color:var(--bad);font-weight:600':v<10?'color:var(--warn);font-weight:600':'';
+function drawDreJob(){
+ const j=S.job_dre;if(!j)return;const run=j.running;
+ ['bDia','bMes'].forEach(b=>{if($(b))$(b).disabled=run});
+ const msg=run?(j.total?j.msg+' ('+j.done+'/'+j.total+')':j.msg):(j.log.length?j.msg:'');
+ if($('dmsg'))$('dmsg').textContent=msg;if($('mmsg'))$('mmsg').textContent=msg;
+ const w=(j.total?Math.round(j.done/j.total*100):0)+'%';if($('dprog'))$('dprog').style.width=w;if($('mprog'))$('mprog').style.width=w;
+ if(dprevRun&&!run){if(tab==='dia')loadDia();if(tab==='mes')loadMes()}dprevRun=run}
+async function loadDia(){if(!$('ddia').value)$('ddia').value=hoje();const r=await fetch('/api/dre/dia?d='+$('ddia').value);DD=await r.json();drawDia()}
+async function runDia(){await post('/api/dre/dia/run',{d:$('ddia').value});load()}
+function mudaDia(n){const d=new Date($('ddia').value+'T12:00:00');d.setDate(d.getDate()+n);$('ddia').value=d.toISOString().slice(0,10);loadDia()}
+function drawDia(){
+ if(!DD)return;const c=DD.cfg,R=DD.res;
+ const f=(id,v)=>{if(document.activeElement!==$(id))$(id).value=v};f('cimp',c.imposto);f('cemb',c.embalagem);f('cjan',c.janela_compra);
+ const lojas=[...new Set([...(R?R.lojas:[]),...Object.keys(c.lojas||{})])];
+ if(!$('clojas').contains(document.activeElement))$('clojas').innerHTML=lojas.length?lojas.map(id=>`<div><label>Loja ${esc(id)}</label><div class="row"><input type="checkbox" data-l="${esc(id)}" ${c.lojas_fora.includes(id)?'':'checked'} aria-label="Contar loja ${esc(id)}"><input type="text" data-n="${esc(id)}" value="${esc(c.lojas[id]||'')}" placeholder="Nome (ex.: ML Duplo Giro)" style="flex:1"></div></div>`).join(''):'<span class="mut">Calcule um dia para as lojas aparecerem.</span>';
+ $('dquando').textContent=R?'Calculado em '+R.quando+' (UTC)':'Este dia ainda não foi calculado';
+ const sl=$('dloja').value;$('dloja').innerHTML='<option value="">Todas as lojas</option>'+lojas.map(id=>`<option value="${esc(id)}">${esc(nomeLoja(id))}</option>`).join('');$('dloja').value=sl;
+ const t=R?R.tot:null;
+ $('dtiles').innerHTML=t?[['Pedidos',t.n,''],['Entrou',brl(t.total),''],['Comissão + frete',brl(t.com+t.frete),''],['Custo dos produtos',brl(t.custo),''],['Imposto + embalagem',brl(t.imp+t.emb),''],['Sobrou',brl(t.sobra)+' <small>('+pct(t.pct)+')</small>',t.sobra<0?'bad':'ok']].map(x=>`<div class="tile ${x[2]}"><span class="num" style="font-size:24px">${x[1]}</span><span>${x[0]}</span></div>`).join('')+(t.falta||t.est?`<div class="tile warn"><span class="num" style="font-size:24px">${t.falta} / ${t.est}</span><span>Sem custo / custo do cadastro (sem compra achada)</span></div>`:''):'';
+ let L=R?R.linhas.filter(l=>(!sl||l.loja===sl)&&!(c.lojas_fora||[]).includes(l.loja)):[];
+ const o=$('dord').value;L=L.slice().sort(o==='sobra'?(a,b)=>a.sobra-b.sobra:o==='pct'?(a,b)=>a.pct-b.pct:o==='total'?(a,b)=>b.total-a.total:(a,b)=>a.num-b.num);
+ $('dcont').textContent=L.length+' pedidos';
+ $('dtb').innerHTML=L.length?L.map(l=>`<tr><td>${esc(l.num)}<div class="mut" style="font-size:11px">${esc(l.nloja)}</div></td><td>${esc(nomeLoja(l.loja))}</td><td style="max-width:260px">${esc(l.item)}<div class="mut" style="font-size:11px">${esc(l.cli)}</div></td><td class="n">${brl(l.total)}</td><td class="n">${brl(l.com)}</td><td class="n">${brl(l.frete)}</td><td class="n" ${l.falta?'style="color:var(--bad)"':''}>${brl(l.custo)}</td><td class="n">${brl(l.emb)}</td><td class="n">${brl(l.imp)}</td><td class="n" style="${corPct(l.pct)}">${brl(l.sobra)}</td><td class="n" style="${corPct(l.pct)}">${pct(l.pct)}</td><td class="mut" style="font-size:12px;max-width:260px">${l.falta?'<span class="tag bad">Sem custo</span> ':l.est?'<span class="tag warn">Cadastro</span> ':''}${esc(l.fontes)}</td></tr>`).join(''):'<tr><td colspan="12" class="mut" style="padding:22px">Nada calculado. Escolha o dia e clique em Calcular dia.</td></tr>';
+}
+async function salvaCfg(){
+ const lojas={},fora=[];document.querySelectorAll('#clojas [data-n]').forEach(e=>{if(e.value.trim())lojas[e.dataset.n]=e.value.trim()});
+ document.querySelectorAll('#clojas [data-l]').forEach(e=>{if(!e.checked)fora.push(e.dataset.l)});
+ await post('/api/dre/cfg',{imposto:$('cimp').value,embalagem:$('cemb').value,janela_compra:$('cjan').value,lojas,lojas_fora:fora});loadDia()}
+// ----- mês -----
+const PAT=[['c6','Saldo C6 Bank',1],['mp','Saldo Mercado Pago',1],['aplic','Aplicações (CDB etc.)',1],['receber','A receber ML + Shopee (a liberar)',1],['est_proprio','Estoque próprio (a custo)',1],['est_full','Estoque no Full (a custo)',1],['pagar','Contas a pagar (fornecedores, parcelas)',-1],['outras_dividas','Outras dívidas',-1]];
+let despL=[];
+async function loadMes(){
+ if(!$('mmes').value){const d=new Date();$('mmes').value=d.toISOString().slice(0,7)}
+ const r=await fetch('/api/dre/mes?m='+$('mmes').value);DM=await r.json();
+ const d=DM.desp||{itens:DM.padrao,das:0,devol:0};despL=d.itens.map(x=>x.slice());$('mdas').value=d.das||'';$('mdevol').value=d.devol||'';
+ const P=DM.pat||{};$('mpat').innerHTML=PAT.map(p=>`<div><label>${p[1]}${p[2]<0?' (−)':''}</label><input type="number" step="0.01" id="pat_${p[0]}" value="${P[p[0]]??''}" oninput="drawPat()"></div>`).join('');
+ if(!DM.pat){if(DM.full&&DM.full.valor)$('pat_est_full').value=DM.full.valor;if(DM.res&&DM.res.pagar&&DM.res.pagar.total)$('pat_pagar').value=DM.res.pagar.total}
+ $('mfmsg').textContent=DM.full?`Último arquivo: ${DM.full.unidades} un. em ${DM.full.skus} SKUs = ${brl(DM.full.valor)}${DM.full.sem_custo.length?' ('+DM.full.sem_custo.length+' SKUs sem custo: '+DM.full.sem_custo.slice(0,8).join(', ')+')':''}`:'';
+ drawDesp();drawMes();drawPat()}
+function drawDesp(){$('mdesp').innerHTML=despL.map((x,i)=>`<div><label>${esc(x[0])} <a href="#" onclick="rmDesp(${i});return false" class="mut" style="font-size:12px">remover</a></label><input type="number" step="0.01" value="${x[1]||''}" oninput="despL[${i}][1]=+this.value||0;drawMes()"></div>`).join('')}
+function addDesp(){const n=$('mnova').value.trim();if(!n)return;despL.push([n,0]);$('mnova').value='';drawDesp()}
+function rmDesp(i){despL.splice(i,1);drawDesp();drawMes()}
+function copiaDesp(){if(!DM.desp_ant){alert('O mês anterior não tem despesas salvas.');return}despL=DM.desp_ant.itens.map(x=>x.slice());drawDesp();drawMes()}
+function calcMes(){
+ const R=DM&&DM.res;if(!R)return null;const t=R.tot,das=+$('mdas').value||0,dev=+$('mdevol').value||0,fixo=despL.reduce((a,x)=>a+(+x[1]||0),0);
+ const imp=das>0?das:t.imp,mc=t.total-t.com-t.frete-t.custo-t.emb-imp;return {t,das,dev,fixo,imp,mc,lucro:mc-fixo-dev}}
+function drawMes(){
+ const R=DM&&DM.res;$('mquando').textContent=R?'Calculado em '+R.quando+' (UTC), pedidos até '+R.ate:'Este mês ainda não foi calculado';
+ const c=calcMes();
+ if(!c){$('mtiles').innerHTML='';$('mdre').innerHTML='<tr><td class="mut">Clique em Calcular mês.</td></tr>';['mloja','mdias','mpiores'].forEach(x=>$(x).innerHTML='');$('mpagar').innerHTML='';return}
+ const t=c.t,p=v=>t.total?pct(v/t.total*100):'-';
+ $('mtiles').innerHTML=[['Pedidos',t.n,''],['Faturamento',brl(t.total),''],['Margem de contribuição',brl(c.mc)+' <small>('+p(c.mc)+')</small>',c.mc<0?'bad':'ok'],['Lucro do mês',brl(c.lucro)+' <small>('+p(c.lucro)+')</small>',c.lucro<0?'bad':'ok']].map(x=>`<div class="tile ${x[2]}"><span class="num" style="font-size:24px">${x[1]}</span><span>${x[0]}</span></div>`).join('')+(t.falta||t.est?`<div class="tile warn"><span class="num" style="font-size:24px">${t.falta} / ${t.est}</span><span>Pedidos sem custo / com custo do cadastro</span></div>`:'');
+ const L=[['Faturamento (pedidos não cancelados)',t.total,1],['(−) Comissões dos marketplaces',-t.com],['(−) Frete pago por você',-t.frete],['(−) Custo dos produtos (compra)',-t.custo],['(−) Embalagem',-t.emb],[c.das>0?'(−) Imposto pago (DAS informado)':'(−) Imposto estimado ('+DM.cfg.imposto+'%)',-c.imp],['= Margem de contribuição',c.mc,1]]
+  .concat(despL.filter(x=>+x[1]).map(x=>['(−) '+x[0],-x[1]])).concat([['(−) Devoluções e reembolsos',-c.dev],['= Lucro do mês',c.lucro,1]]);
+ $('mdre').innerHTML=L.map(x=>`<tr${x[2]?' style="font-weight:700"':''}><td>${esc(x[0])}</td><td class="n" style="${x[1]<0&&x[2]?'color:var(--bad)':''}">${brl(x[1])}</td><td class="n mut">${p(x[1])}</td></tr>`).join('')+
+  `<tr><td colspan="3" class="mut" style="font-size:13px;padding-top:14px">Caixa do mês: compras lançadas no Bling ${brl(R.compras_pc)} em pedidos de compra e ${brl(R.compras_nf)} em NFs de entrada${R.devol_nf?'; NFs de devolução '+brl(R.devol_nf):''}. Esse dinheiro vira estoque, por isso aparece no Patrimônio, não no lucro.</td></tr>`;
+ $('mloja').innerHTML=Object.entries(R.lojas).map(([id,s])=>`<tr${(DM.cfg.lojas_fora||[]).includes(id)?' class="mut"':''}><td>${esc(nomeLoja(id))}${(DM.cfg.lojas_fora||[]).includes(id)?' (fora dos totais)':''}</td><td class="n">${s.n}</td><td class="n">${brl(s.total)}</td><td class="n">${brl(s.com+s.frete)}</td><td class="n">${brl(s.custo)}</td><td class="n" style="${corPct(s.pct)}">${brl(s.sobra)}</td><td class="n" style="${corPct(s.pct)}">${pct(s.pct)}</td></tr>`).join('');
+ $('mdias').innerHTML=R.dias.map(s=>`<tr><td><a href="#" onclick="$('ddia').value='${s.dia}';go('dia');return false">${s.dia.split('-').reverse().join('/')}</a></td><td class="n">${s.n}</td><td class="n">${brl(s.total)}</td><td class="n" style="${corPct(s.pct)}">${brl(s.sobra)}</td><td class="n" style="${corPct(s.pct)}">${pct(s.pct)}</td></tr>`).join('');
+ $('mpiores').innerHTML=R.piores.map(l=>`<tr><td>${l.dia.slice(8)}/${l.dia.slice(5,7)}</td><td>${esc(l.num)}</td><td style="max-width:280px">${esc(l.item)}</td><td class="n">${brl(l.total)}</td><td class="n">${brl(l.custo)}</td><td class="n" style="${corPct(l.pct)}">${brl(l.sobra)}</td><td class="n" style="${corPct(l.pct)}">${pct(l.pct)}</td><td class="mut" style="font-size:12px;max-width:260px">${esc(l.fontes)}</td></tr>`).join('');
+ const pg=R.pagar||{};$('mpagar').innerHTML=pg.erro?`<p class="mut">Não consegui ler: ${esc(pg.erro)}</p>`:(pg.meses&&pg.meses.length?`<table style="min-width:0"><tbody>${pg.meses.map(m=>`<tr><td>Vence em ${esc(m[0])}</td><td class="n">${brl(m[1])}</td></tr>`).join('')}<tr style="font-weight:700"><td>Total em aberto</td><td class="n">${brl(pg.total)}</td></tr></tbody></table><p class="mut">Só aparece o que está lançado em Contas a pagar no Bling (as parcelas 30/60/90 das notas).</p>`:'<p class="mut">Nenhuma conta a pagar em aberto no Bling.</p>');
+ drawPat()}
+function patVal(P){return PAT.reduce((a,p)=>a+p[2]*(+P[p[0]]||0),0)}
+function drawPat(){
+ if(!$('pat_c6'))return;const P={};PAT.forEach(p=>P[p[0]]=$('pat_'+p[0]).value);const pl=patVal(P),c=calcMes();
+ let h=`<div class="tiles" style="margin:0"><div class="tile ${pl<0?'bad':'ok'}"><span class="num" style="font-size:24px">${brl(pl)}</span><span>Patrimônio da empresa</span></div>`;
+ if(DM&&DM.pat_ant){const d=pl-patVal(DM.pat_ant);h+=`<div class="tile ${d<0?'bad':'ok'}"><span class="num" style="font-size:24px">${brl(d)}</span><span>Cresceu desde o mês anterior (o que sobrou de verdade)</span></div>`}
+ else h+=`<div class="tile"><span class="num" style="font-size:18px">—</span><span>Salve o patrimônio do mês anterior para ver quanto cresceu</span></div>`;
+ if(c&&c.lucro>0)h+=`<div class="tile"><span class="num" style="font-size:24px">${brl(c.lucro*0.3)}</span><span>Parcela segura (30% do lucro do mês)</span></div>`;
+ $('mpatres').innerHTML=h+'</div>'}
+async function salvaDesp(){const c=calcMes();await post('/api/dre/desp',{m:$('mmes').value,itens:despL,das:$('mdas').value,devol:$('mdevol').value,lucro:c?c.lucro:0});$('mdmsg').textContent='Salvo.';setTimeout(()=>$('mdmsg').textContent='',2500)}
+async function salvaPat(){const campos={};PAT.forEach(p=>campos[p[0]]=$('pat_'+p[0]).value);await post('/api/dre/pat',{m:$('mmes').value,campos});$('mpmsg').textContent='Salvo.';const r=await fetch('/api/dre/mes?m='+$('mmes').value);DM=await r.json();drawPat()}
+async function lerFull(inp){
+ const f=inp.files[0];if(!f)return;$('mfmsg').textContent='Lendo arquivo...';
+ try{
+  if(!window.XLSX)await new Promise((ok,er)=>{const s=document.createElement('script');s.src='https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js';s.onload=ok;s.onerror=er;document.head.appendChild(s)});
+  const wb=XLSX.read(await f.arrayBuffer(),{type:'array'});const ws=wb.Sheets['Resumo']||wb.Sheets[wb.SheetNames[0]];
+  const rows=XLSX.utils.sheet_to_json(ws,{header:1,defval:null});
+  const h=rows.findIndex(r=>r.some(v=>String(v||'').trim()==='SKU'));if(h<0)throw 'não achei a coluna SKU';
+  const cs=rows[h].findIndex(v=>String(v||'').trim()==='SKU'),sub=rows[h+1]||[];
+  const col=t=>sub.findIndex(v=>String(v||'').toLowerCase().startsWith(t));
+  const cols=['entrada pendente','em transferência','aptas para venda','não aptas para venda'].map(col).filter(i=>i>=0);
+  if(!cols.length)throw 'não achei as colunas de unidades';
+  const itens={};rows.slice(h+2).forEach(r=>{const s=String(r[cs]||'').trim();if(!s)return;const q=cols.reduce((a,i)=>a+(+r[i]||0),0);if(q>0)itens[s]=(itens[s]||0)+q});
+  $('mfmsg').textContent='Calculando valor a custo...';
+  const j=await post('/api/dre/full',{itens});if(j.erro)throw j.erro;
+  $('pat_est_full').value=j.valor;drawPat();
+  $('mfmsg').textContent=`${j.unidades} un. em ${j.skus} SKUs = ${brl(j.valor)}${j.sem_custo.length?' ('+j.sem_custo.length+' SKUs sem custo: '+j.sem_custo.slice(0,8).join(', ')+')':''}. Clique em Salvar patrimônio.`;
+ }catch(e){$('mfmsg').textContent='Erro: '+e}inp.value=''}
+async function runMes(){await post('/api/dre/mes/run',{m:$('mmes').value});load()}
 let lastLoad=0;
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)load()});
-setInterval(()=>{if(document.hidden||!S)return;const run=[S.job,S.job_send,S.job_sync,S.job_full,S.job_conf].some(x=>x&&x.running);if(run||Date.now()-lastLoad>120000)load()},4000);
+setInterval(()=>{if(document.hidden||!S)return;const run=[S.job,S.job_send,S.job_sync,S.job_full,S.job_conf,S.job_dre].some(x=>x&&x.running);if(run||Date.now()-lastLoad>120000)load()},4000);
 load();
+if(tab==='dia')loadDia();if(tab==='mes')loadMes();
 </script></body></html>"""
 
 
