@@ -37,6 +37,13 @@ ML_SECRET = os.environ.get("ML_CLIENT_SECRET", "")
 
 BLING_ID = os.environ.get("BLING_CLIENT_ID", "")      # app criado no Bling da M3
 BLING_SECRET = os.environ.get("BLING_CLIENT_SECRET", "")
+BLING_DG_ID = os.environ.get("BLING_DG_CLIENT_ID", "")      # app criado no Bling da Duplo Giro (DRE)
+BLING_DG_SECRET = os.environ.get("BLING_DG_CLIENT_SECRET", "")
+BL_CONTAS = {"m3": ("bling_tok", "Bling M3"), "dg": ("bling_dg_tok", "Bling Duplo Giro")}
+
+
+def _bl_cred(conta):
+    return (BLING_DG_ID, BLING_DG_SECRET) if conta == "dg" else (BLING_ID, BLING_SECRET)
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "")
 USE_PG = DATABASE_URL.startswith("postgres")
@@ -510,37 +517,39 @@ def ml_items(prefixos, log):
 # ----------------------------------------------------------------------------
 # Bling da M3 (custo, peso e medidas)
 # ----------------------------------------------------------------------------
-def bl_auth_url():
+def bl_auth_url(conta="m3"):
     return "https://www.bling.com.br/Api/v3/oauth/authorize?" + urlencode(
-        {"response_type": "code", "client_id": BLING_ID, "state": "criador"})
+        {"response_type": "code", "client_id": _bl_cred(conta)[0], "state": "dg" if conta == "dg" else "criador"})
 
 
-def bl_post_token(data):
-    basic = base64.b64encode(f"{BLING_ID}:{BLING_SECRET}".encode()).decode()
+def bl_post_token(data, conta="m3"):
+    cid, sec = _bl_cred(conta)
+    basic = base64.b64encode(f"{cid}:{sec}".encode()).decode()
     r = requests.post("https://api.bling.com.br/Api/v3/oauth/token", data=data, timeout=30,
                       headers={"Authorization": "Basic " + basic, "Accept": "1.0"}).json()
     if "access_token" not in r:
         raise RuntimeError(f"Bling: {r.get('error', {}).get('description') or r}")
-    kv_set("bling_tok", {"access_token": r["access_token"], "refresh_token": r["refresh_token"],
+    kv_set(BL_CONTAS[conta][0], {"access_token": r["access_token"], "refresh_token": r["refresh_token"],
                          "expires_at": time.time() + int(r.get("expires_in", 21600))})
 
 
-def bl_exchange(code):
-    bl_post_token({"grant_type": "authorization_code", "code": code})
+def bl_exchange(code, conta="m3"):
+    bl_post_token({"grant_type": "authorization_code", "code": code}, conta)
 
 
-def bl_token():
-    t = kv_get("bling_tok")
+def bl_token(conta="m3"):
+    chave, nome = BL_CONTAS[conta]
+    t = kv_get(chave)
     if not t:
-        raise RuntimeError("Bling M3 não conectado")
+        raise RuntimeError(f"{nome} não conectado (aba Conexões)")
     if t["expires_at"] - time.time() < 300:
-        bl_post_token({"grant_type": "refresh_token", "refresh_token": t["refresh_token"]})
-        t = kv_get("bling_tok")
+        bl_post_token({"grant_type": "refresh_token", "refresh_token": t["refresh_token"]}, conta)
+        t = kv_get(chave)
     return t
 
 
-def bl_get(path, params=None):
-    t = bl_token()
+def bl_get(path, params=None, conta="m3"):
+    t = bl_token(conta)
     for tentativa in range(5):
         time.sleep(0.4)   # limite do Bling: 3 consultas por segundo
         r = requests.get("https://api.bling.com.br/Api/v3" + path, params=params, timeout=60,
@@ -618,9 +627,9 @@ def bling_fiscal(skus):
     return out
 
 
-def bling_empresa():
-    """Nome da conta Bling conectada (para conferir se é a M3)."""
-    code, r = bl_get("/empresas/me/dados-basicos")
+def bling_empresa(conta="m3"):
+    """Nome da conta Bling conectada (para conferir qual empresa é)."""
+    code, r = bl_get("/empresas/me/dados-basicos", None, conta)
     if code != 200:
         return f"não foi possível ler a empresa (resposta {code})"
     d = r.get("data") or {}
@@ -1187,7 +1196,7 @@ def bl_lista(path, params):
     while pag < 200:
         p = dict(params)
         p.update(pagina=pag, limite=100)
-        code, r = bl_get(path, p)
+        code, r = bl_get(path, p, "dg")
         if code != 200:
             raise RuntimeError(f"Bling {path} respondeu {code}: {str(r)[:160]}")
         d = r.get("data") or []
@@ -1251,7 +1260,7 @@ def dre_compras(ini, fim):
         if row:
             out.append(json.loads(row[0][0]))
             continue
-        code, r = bl_get(("/pedidos/compras/" if tp == "pc" else "/nfe/") + str(x["id"]))
+        code, r = bl_get(("/pedidos/compras/" if tp == "pc" else "/nfe/") + str(x["id"]), None, "dg")
         if code != 200:
             continue
         d = dre_resumo_doc(tp, r.get("data") or {})
@@ -1281,7 +1290,7 @@ def dre_cadastro(codes):
     """Custo do cadastro no Bling (fallback quando não há compra)."""
     out, codes = {}, sorted({c for c in codes if c})
     for i in range(0, len(codes), 50):
-        code, r = bl_get("/produtos", {"codigos[]": codes[i:i + 50], "criterio": 5, "limite": 100})
+        code, r = bl_get("/produtos", {"codigos[]": codes[i:i + 50], "criterio": 5, "limite": 100}, "dg")
         if code != 200:
             continue
         for it in r.get("data") or []:
@@ -1372,7 +1381,7 @@ def dre_pedidos(ini, fim):
         if row and row[0][0] == sit:
             out.append(json.loads(row[0][1]))
         else:
-            code, r = bl_get(f"/pedidos/vendas/{sid}")
+            code, r = bl_get(f"/pedidos/vendas/{sid}", None, "dg")
             if code == 200:
                 d = dre_resumo_ped(r.get("data") or {})
                 run("DELETE FROM dre_ped WHERE id=?", (sid,))
@@ -1425,8 +1434,16 @@ def _soma(ls):
     return s
 
 
+def _dre_empresa():
+    try:
+        jlog("Bling usado no DRE: " + bling_empresa("dg"))
+    except Exception as e:
+        jlog(f"Bling Duplo Giro: {e}"[:200])
+
+
 def job_dre_dia(dia):
     cfg = dre_cfg()
+    _dre_empresa()
     peds = dre_pedidos(dia, dia)
     C, _ = dre_montar_custos(dia, dia, [i[0] for p in peds for i in p["itens"]], cfg)
     lojas = sorted({p["loja"] for p in peds})
@@ -1438,6 +1455,7 @@ def job_dre_dia(dia):
 
 def job_dre_mes(mes):
     cfg = dre_cfg()
+    _dre_empresa()
     ini = mes + "-01"
     y, m = int(mes[:4]), int(mes[5:7])
     fim_dt = (datetime(y + (m == 12), m % 12 + 1, 1) - timedelta(days=1))
@@ -1528,7 +1546,8 @@ def health():
 @app.route("/connect/<svc>")
 def connect(svc):
     try:
-        url = {"shopee": sp_auth_url, "ml": ml_auth_url, "bling": bl_auth_url}[svc]()
+        url = {"shopee": sp_auth_url, "ml": ml_auth_url, "bling": bl_auth_url,
+               "bling_dg": lambda: bl_auth_url("dg")}[svc]()
     except KeyError:
         return "serviço inválido", 404
     return redirect(url)
@@ -1547,6 +1566,10 @@ def callback(svc):
             sp_exchange(code, request.args.get("shop_id"))
         elif svc == "ml":
             ml_exchange(code)
+        elif svc == "bling" and request.args.get("state") == "dg":
+            bl_exchange(code, "dg")
+        elif svc == "bling_dg":
+            bl_exchange(code, "dg")
         elif svc == "bling":
             bl_exchange(code)
         else:
@@ -1598,8 +1621,8 @@ def _cands():
 def api_state():
     cands = _cands()
     return jsonify({
-        "conn": {"shopee": bool(kv_get("shopee_tok")), "ml": bool(kv_get("ml_tok")), "bling": bool(kv_get("bling_tok"))},
-        "cfg_ok": {"shopee": bool(SHOPEE_PID and SHOPEE_KEY), "ml": bool(ML_ID and ML_SECRET), "bling": bool(BLING_ID and BLING_SECRET)},
+        "conn": {"shopee": bool(kv_get("shopee_tok")), "ml": bool(kv_get("ml_tok")), "bling": bool(kv_get("bling_tok")), "bling_dg": bool(kv_get("bling_dg_tok"))},
+        "cfg_ok": {"shopee": bool(SHOPEE_PID and SHOPEE_KEY), "ml": bool(ML_ID and ML_SECRET), "bling": bool(BLING_ID and BLING_SECRET), "bling_dg": bool(BLING_DG_ID and BLING_DG_SECRET)},
         "settings": settings(), "dry": dry_run_on(), "job": JOBS["analisar"], "job_send": JOBS["enviar"], "job_sync": JOBS["sync"], "job_full": JOBS["full"], "job_conf": JOBS["conf"], "job_dre": JOBS["dre"], "full_quando": _full_quando(), "cands": cands, "max_lote": MAX_LOTE})
 
 
@@ -1636,7 +1659,7 @@ def api_bling_teste():
     sku = request.args.get("sku", "").strip()
     out = {}
     try:
-        out["conta"] = bling_empresa()
+        out["conta"] = bling_empresa(request.args.get("conta", "m3"))
         if sku:
             BL_ULT_ERRO["msg"] = ""
             out["dados"] = bling_dados(sku)
@@ -2056,7 +2079,7 @@ input[type=text],input[type=number],textarea,select{width:100%;font:inherit;padd
 </section>
 
 <section id="p-conexoes" hidden><div class="card"><h2>Conexões</h2><div id="conns"></div>
-<p class="mut">O Bling usado aqui é o da M3. Para trocar de conta, entre nela em janela anônima e clique em Reconectar.</p></div></section>
+<p class="mut">O Bling M3 é usado no criador de anúncios e na reposição do Full; o Bling Duplo Giro é usado só nas abas de DRE. Para trocar de conta, entre nela em janela anônima e clique em Reconectar.</p></div></section>
 
 <section id="p-regras" hidden><div class="card"><h2>Regras de preço e envio</h2>
 <div class="grid">
@@ -2084,7 +2107,7 @@ const $=id=>document.getElementById(id);
 const acima=c=>c.dif!=null&&c.dif>Number((S&&S.settings.alerta_acima_ml)||0);
 const brl=v=>v==null?'-':'R$ '+Number(v).toFixed(2).replace('.',',');
 const esc=t=>String(t==null?'':t).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-const NOMES={ml:'Mercado Livre (Duplo Giro)',bling:'Bling M3',shopee:'Shopee'};
+const NOMES={ml:'Mercado Livre (Duplo Giro)',bling:'Bling M3',shopee:'Shopee',bling_dg:'Bling Duplo Giro (DRE)'};
 const SIT={pendente:['Pronto','ok'],bloqueado:['Bloqueado','warn'],sem_custo:['Sem custo','bad'],sem_foto:['Sem foto','bad'],sem_estoque:['Sem estoque','warn'],simulado:['Simulado','warn'],criado:['Criado','ok'],erro:['Erro','bad'],erro_preco:['Erro de preço','bad']};
 const PROB=['sem_custo','sem_foto','sem_estoque','bloqueado','erro','erro_preco'];
 const match=(c,f)=>f==='acima'?acima(c):f==='problemas'?PROB.includes(c.status):(!f||c.status===f);
@@ -2096,7 +2119,7 @@ function draw(){
  ['anuncios','full','conexoes','regras','dia','mes'].forEach(t=>{$('p-'+t).hidden=tab!==t;$('t-'+t).classList.toggle('on',tab===t)});
  $('bar').hidden=tab!=='anuncios';
  $('modo').innerHTML=S.dry?'<span class="mode sim">Modo simulação: nada é criado</span>':'<span class="mode live">Modo real: cria na Shopee</span>';
- $('dots').innerHTML=Object.keys(NOMES).map(k=>`<span title="${NOMES[k]}"><i class="dot ${S.conn[k]?'ok':''}"></i>${k==='ml'?'ML':k==='bling'?'Bling':'Shopee'}</span>`).join('');
+ $('dots').innerHTML=Object.keys(NOMES).map(k=>`<span title="${NOMES[k]}"><i class="dot ${S.conn[k]?'ok':''}"></i>${k==='ml'?'ML':k==='bling'?'Bling M3':k==='bling_dg'?'Bling DG':'Shopee'}</span>`).join('');
  $('conns').innerHTML=Object.keys(NOMES).map(k=>{const on=S.conn[k],cfg=S.cfg_ok[k];
   return `<div class="conn"><b>${NOMES[k]}</b><span class="row"><span class="tag ${on?'ok':'bad'}">${on?'Conectado':(cfg?'Não conectado':'Faltam variáveis no Render')}</span>${cfg?`<a class="btn" href="/connect/${k}">${on?'Reconectar':'Conectar'}</a>`:''}</span></div>`}).join('');
  const st=S.settings,f=(id,v)=>{const e=$(id);if(document.activeElement!==e){if(e.type==='checkbox')e.checked=!!v;else e.value=v}};
