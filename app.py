@@ -1181,7 +1181,8 @@ DRE_DEF = {"imposto": 7.2, "embalagem": 2.0, "janela_compra": 30, "lojas": {}, "
 DESP_PADRAO = [["Pró-labore", 0], ["INSS", 0], ["Aluguel", 300], ["Bling", 185], ["Claude", 100],
                ["Mercado Turbo", 100], ["Contabilidade", 337], ["Ads Mercado Livre", 0], ["Ads Shopee", 0],
                ["Outras", 0]]
-NF_FORA = (2, 4, 9)   # NF cancelada, rejeitada, denegada
+NF_FORA = (2, 4, 9)
+DRE_INICIO = os.environ.get("DRE_INICIO", "2026-01-01")   # começo da operação: compras são buscadas desde aqui   # NF cancelada, rejeitada, denegada
 
 
 def dre_cfg():
@@ -1288,7 +1289,7 @@ def _partes(cod):
 
 def dre_cadastro(codes):
     """Custo do cadastro no Bling (fallback quando não há compra)."""
-    out, codes = {}, sorted({c for c in codes if c})
+    out, ids, codes = {}, {}, sorted({c for c in codes if c})
     for i in range(0, len(codes), 50):
         code, r = bl_get("/produtos", {"codigos[]": codes[i:i + 50], "criterio": 5, "limite": 100}, "dg")
         if code != 200:
@@ -1297,6 +1298,15 @@ def dre_cadastro(codes):
             v = float(it.get("precoCusto") or 0)
             if v > 0:
                 out[norm(it.get("codigo"))] = v
+            else:
+                ids[norm(it.get("codigo"))] = it.get("id")
+    for k, pid in list(ids.items())[:300]:     # sem custo na lista: olha o fornecedor.precoCusto do produto
+        code, r = bl_get(f"/produtos/{pid}", None, "dg")
+        if code == 200:
+            d = r.get("data") or {}
+            v = float((d.get("fornecedor") or {}).get("precoCusto") or d.get("precoCusto") or 0)
+            if v > 0:
+                out[k] = v
     return out
 
 
@@ -1324,9 +1334,12 @@ class Custos:
                 diff = (datetime.strptime(dd, "%Y-%m-%d") - d0).days
             except ValueError:
                 continue
-            if abs(diff) > self.jan:
-                continue
-            score = (abs(diff), 0 if diff >= 0 else 1)   # empate: vale a compra feita depois da venda
+            if abs(diff) <= self.jan:
+                score = (0, abs(diff), 0 if diff >= 0 else 1)   # perto da venda; empate: compra feita depois
+            elif diff < 0:
+                score = (1, -diff, 0)                            # senão: a última compra antes da venda
+            else:
+                score = (2, diff, 0)                             # senão: a primeira compra depois
             if best is None or score < best[0]:
                 best = (score, v, nome)
         return (best[1], best[2]) if best else None
@@ -1395,7 +1408,7 @@ def dre_pedidos(ini, fim):
 
 def dre_montar_custos(ini, fim, codes, cfg):
     jan = int(cfg["janela_compra"])
-    a = (datetime.strptime(ini, "%Y-%m-%d") - timedelta(days=jan)).strftime("%Y-%m-%d")
+    a = max(DRE_INICIO, (datetime.strptime(ini, "%Y-%m-%d") - timedelta(days=400)).strftime("%Y-%m-%d"))
     b = min(datetime.strptime(fim, "%Y-%m-%d") + timedelta(days=jan), datetime.now()).strftime("%Y-%m-%d")
     docs = dre_compras(a, b)
     todos = set()
@@ -1518,6 +1531,100 @@ def dre_valor_full(itens):
         linhas.append([sku, q, round(c, 2), f])
     return {"valor": round(tot, 2), "skus": len(itens), "unidades": sum(itens.values()), "sem_custo": sem,
             "quando": now()}
+
+
+ML_PED = re.compile(r"^\d{14,20}$")
+
+
+def ml_pedido(oid):
+    """Lê (só leitura) o pedido no Mercado Livre; se o número for de um pacote, junta os pedidos dele."""
+    k = f"mlo{oid}"
+    row = run("SELECT data FROM dre_doc WHERE k=?", (k,), True)
+    if row:
+        return json.loads(row[0][0])
+    code, r = ml_get(f"/orders/{oid}")
+    ords = [r] if code == 200 else []
+    if not ords:
+        code, pk = ml_get(f"/packs/{oid}")
+        if code == 200:
+            for o in pk.get("orders") or []:
+                c2, r2 = ml_get(f"/orders/{o.get('id')}")
+                if c2 == 200:
+                    ords.append(r2)
+    if not ords:
+        return None
+    d = {"itens": 0.0, "cheio": 0.0, "pago": 0.0, "frete_comprador": 0.0, "cupom": 0.0, "tarifa": 0.0,
+         "status": ",".join(sorted({o.get("status") or "" for o in ords})), "titulos": []}
+    for o in ords:
+        d["itens"] += float(o.get("total_amount") or 0)
+        d["cupom"] += float((o.get("coupon") or {}).get("amount") or 0)
+        for it in o.get("order_items") or []:
+            q = float(it.get("quantity") or 0)
+            d["cheio"] += float(it.get("full_unit_price") or it.get("unit_price") or 0) * q
+            d["tarifa"] += float(it.get("sale_fee") or 0) * q
+            d["titulos"].append(((it.get("item") or {}).get("title") or "")[:60])
+        for pg in o.get("payments") or []:
+            if pg.get("status") == "approved":
+                d["pago"] += float(pg.get("transaction_amount") or 0)
+                d["frete_comprador"] += float(pg.get("shipping_cost") or 0)
+    d = {x: (round(v, 2) if isinstance(v, float) else v) for x, v in d.items()}
+    if "paid" in d["status"] or "cancelled" in d["status"]:    # pedido fechado: guarda
+        run("DELETE FROM dre_doc WHERE k=?", (k,))
+        run("INSERT INTO dre_doc (k, dia, data) VALUES (?,?,?)", (k, "", json.dumps(d)))
+    return d
+
+
+def _motivo(b, m):
+    t = m["itens"]
+    perto = lambda x: abs(b - x) <= 0.05
+    if perto(t):
+        return "ok"
+    if m["cheio"] > t + 0.05 and perto(m["cheio"]):
+        return "Bling usou o preço cheio (antes do desconto da promoção)"
+    if m["frete_comprador"] and perto(t + m["frete_comprador"]):
+        return "Bling somou o frete pago pelo comprador"
+    if m["cupom"] and perto(t + m["cupom"]):
+        return "Bling somou o cupom"
+    return "Outra diferença"
+
+
+def job_conf_ml(mes):
+    """Compara o valor de cada pedido do ML no Bling com o valor real da venda no ML (só leitura)."""
+    cfg = dre_cfg()
+    ini = mes + "-01"
+    y, m = int(mes[:4]), int(mes[5:7])
+    fim = min(datetime(y + (m == 12), m % 12 + 1, 1) - timedelta(days=1), datetime.now()).strftime("%Y-%m-%d")
+    peds = [p for p in dre_pedidos(ini, fim) if ML_PED.match(str(p.get("nloja") or ""))
+            and p["loja"] not in cfg["lojas_fora"]]
+    J().update(total=len(peds), done=0)
+    jlog(f"{len(peds)} pedidos do Mercado Livre para conferir")
+    linhas, cont, falhas = [], {}, 0
+    for p in peds:
+        J()["done"] += 1
+        try:
+            mlp = ml_pedido(p["nloja"])
+        except Exception as e:
+            mlp, falhas = None, falhas + 1
+            if falhas <= 3:
+                jlog(f"ML {p['nloja']}: {e}"[:160])
+        if not mlp:
+            cont["Não achei no ML"] = cont.get("Não achei no ML", 0) + 1
+            continue
+        mot = _motivo(p["total"], mlp)
+        cont[mot] = cont.get(mot, 0) + 1
+        if mot != "ok" or abs(p["com"] - mlp["tarifa"]) > 0.5:
+            linhas.append({"dia": p["dia"], "num": p["num"], "nloja": p["nloja"], "bling": p["total"],
+                           "ml": mlp["itens"], "cheio": mlp["cheio"], "frete_c": mlp["frete_comprador"],
+                           "dif": round(p["total"] - mlp["itens"], 2), "com_b": p["com"], "com_ml": mlp["tarifa"],
+                           "motivo": mot, "titulo": (mlp["titulos"] or [""])[0]})
+        if J()["done"] % 25 == 0:
+            jlog(f"Conferidos {J()['done']} de {J()['total']}")
+    a_mais = [l for l in linhas if l["dif"] > 0.05]
+    dif = round(sum(l["dif"] for l in a_mais), 2)
+    kv_set("dre_mlconf_" + mes, {"quando": now(), "n": len(peds), "cont": cont, "linhas": linhas,
+                                 "a_mais": len(a_mais), "dif": dif,
+                                 "imposto_a_mais": round(dif * float(cfg["imposto"]) / 100, 2)})
+    jlog(f"Conferência concluída: {len(a_mais)} pedidos com valor maior no Bling (R$ {dif:.2f})")
 
 
 # ----------------------------------------------------------------------------
@@ -1858,7 +1965,20 @@ def api_dre_mes():
     return jsonify({"res": kv_get("dre_mes_" + m), "desp": kv_get("dre_desp_" + m),
                     "desp_ant": kv_get("dre_desp_" + _mes_ant(m)) if re.match(r"^\d{4}-\d{2}$", m) else None,
                     "pat": kv_get("dre_pat_" + m), "pat_ant": kv_get("dre_pat_" + _mes_ant(m)) if re.match(r"^\d{4}-\d{2}$", m) else None,
-                    "full": kv_get("dre_full"), "cfg": dre_cfg(), "padrao": DESP_PADRAO})
+                    "full": kv_get("dre_full"), "cfg": dre_cfg(), "padrao": DESP_PADRAO,
+                    "mlconf": kv_get("dre_mlconf_" + m)})
+
+
+@app.route("/api/dre/mlconf/run", methods=["POST"])
+def api_dre_mlconf_run():
+    m = str((request.get_json(force=True) or {}).get("m", ""))
+    if not re.match(r"^\d{4}-\d{2}$", m):
+        return jsonify({"erro": "Mês inválido"}), 400
+    if not kv_get("ml_tok"):
+        return jsonify({"erro": "Mercado Livre não conectado (aba Conexões)"}), 400
+    if not start_job("dre", job_conf_ml, m):
+        return jsonify({"erro": "Já existe um cálculo de DRE em andamento"}), 409
+    return jsonify({"ok": True})
 
 
 @app.route("/api/dre/mes/run", methods=["POST"])
@@ -2075,6 +2195,12 @@ input[type=text],input[type=number],textarea,select{width:100%;font:inherit;padd
 <div class="card"><h2>Contas a pagar em aberto (Bling)</h2><div id="mpagar"></div></div>
 <div class="card"><h2>Por loja</h2><div class="tw"><table><thead><tr><th>Loja</th><th class="n">Pedidos</th><th class="n">Entrou</th><th class="n">Taxas + frete</th><th class="n">Custo</th><th class="n">Sobrou</th><th class="n">%</th></tr></thead><tbody id="mloja"></tbody></table></div></div>
 <div class="card"><h2>Dia a dia</h2><div class="tw" style="max-height:360px"><table><thead><tr><th>Dia</th><th class="n">Pedidos</th><th class="n">Entrou</th><th class="n">Sobrou</th><th class="n">%</th></tr></thead><tbody id="mdias"></tbody></table></div></div>
+<div class="card"><div class="row" style="margin-bottom:10px"><h2 style="margin:0;margin-right:auto">Conferência de valores: Mercado Livre x Bling</h2><button class="pri" id="bMl" onclick="runMl()">Conferir pedidos do mês no ML</button></div>
+<p class="mut" style="margin-top:0">Só leitura pela API oficial: compara o valor de cada pedido no Bling (que vira a nota e o imposto) com o valor da venda no Mercado Livre, e a comissão do Bling com a tarifa do ML.</p>
+<div id="mmlres"></div>
+<div class="row" style="margin:10px 0"><select id="mlfil" onchange="drawMl()" style="width:auto"></select><span class="tag" id="mlcont"></span></div>
+<div class="tw" style="max-height:420px"><table><thead><tr><th>Dia</th><th>Pedido Bling / ML</th><th>Produto</th><th class="n">Bling</th><th class="n">Venda no ML</th><th class="n">Preço cheio</th><th class="n">Frete comprador</th><th class="n">Diferença</th><th class="n">Comissão Bling / ML</th><th>Motivo provável</th></tr></thead><tbody id="mltb"></tbody></table></div></div>
+<div class="card"><h2>Itens sem custo</h2><div id="msemcusto" class="mut"></div></div>
 <div class="card"><h2>Pedidos que deram menos (ou prejuízo)</h2><div class="tw" style="max-height:360px"><table><thead><tr><th>Dia</th><th>Pedido</th><th>Produto</th><th class="n">Entrou</th><th class="n">Custo</th><th class="n">Sobrou</th><th class="n">%</th><th>Custo veio de</th></tr></thead><tbody id="mpiores"></tbody></table></div></div>
 </section>
 
@@ -2243,7 +2369,7 @@ const nomeLoja=id=>((DD&&DD.cfg)||(DM&&DM.cfg)||{lojas:{}}).lojas[id]||('Loja '+
 const corPct=v=>v<0?'color:var(--bad);font-weight:600':v<10?'color:var(--warn);font-weight:600':'';
 function drawDreJob(){
  const j=S.job_dre;if(!j)return;const run=j.running;
- ['bDia','bMes'].forEach(b=>{if($(b))$(b).disabled=run});
+ ['bDia','bMes','bMl'].forEach(b=>{if($(b))$(b).disabled=run});
  const msg=run?(j.total?j.msg+' ('+j.done+'/'+j.total+')':j.msg):(j.log.length?j.msg:'');
  if($('dmsg'))$('dmsg').textContent=msg;if($('mmsg'))$('mmsg').textContent=msg;
  const w=(j.total?Math.round(j.done/j.total*100):0)+'%';if($('dprog'))$('dprog').style.width=w;if($('mprog'))$('mprog').style.width=w;
@@ -2279,7 +2405,7 @@ async function loadMes(){
  const P=DM.pat||{};$('mpat').innerHTML=PAT.map(p=>`<div><label>${p[1]}${p[2]<0?' (−)':''}</label><input type="number" step="0.01" id="pat_${p[0]}" value="${P[p[0]]??''}" oninput="drawPat()"></div>`).join('');
  if(!DM.pat){if(DM.full&&DM.full.valor)$('pat_est_full').value=DM.full.valor;if(DM.res&&DM.res.pagar&&DM.res.pagar.total)$('pat_pagar').value=DM.res.pagar.total}
  $('mfmsg').textContent=DM.full?`Último arquivo: ${DM.full.unidades} un. em ${DM.full.skus} SKUs = ${brl(DM.full.valor)}${DM.full.sem_custo.length?' ('+DM.full.sem_custo.length+' SKUs sem custo: '+DM.full.sem_custo.slice(0,8).join(', ')+')':''}`:'';
- drawDesp();drawMes();drawPat()}
+ drawDesp();drawMes();drawPat();drawMl()}
 function drawDesp(){$('mdesp').innerHTML=despL.map((x,i)=>`<div><label>${esc(x[0])} <a href="#" onclick="rmDesp(${i});return false" class="mut" style="font-size:12px">remover</a></label><input type="number" step="0.01" value="${x[1]||''}" oninput="despL[${i}][1]=+this.value||0;drawMes()"></div>`).join('')}
 function addDesp(){const n=$('mnova').value.trim();if(!n)return;despL.push([n,0]);$('mnova').value='';drawDesp()}
 function rmDesp(i){despL.splice(i,1);drawDesp();drawMes()}
@@ -2300,6 +2426,7 @@ function drawMes(){
  $('mloja').innerHTML=Object.entries(R.lojas).map(([id,s])=>`<tr${(DM.cfg.lojas_fora||[]).includes(id)?' class="mut"':''}><td>${esc(nomeLoja(id))}${(DM.cfg.lojas_fora||[]).includes(id)?' (fora dos totais)':''}</td><td class="n">${s.n}</td><td class="n">${brl(s.total)}</td><td class="n">${brl(s.com+s.frete)}</td><td class="n">${brl(s.custo)}</td><td class="n" style="${corPct(s.pct)}">${brl(s.sobra)}</td><td class="n" style="${corPct(s.pct)}">${pct(s.pct)}</td></tr>`).join('');
  $('mdias').innerHTML=R.dias.map(s=>`<tr><td><a href="#" onclick="$('ddia').value='${s.dia}';go('dia');return false">${s.dia.split('-').reverse().join('/')}</a></td><td class="n">${s.n}</td><td class="n">${brl(s.total)}</td><td class="n" style="${corPct(s.pct)}">${brl(s.sobra)}</td><td class="n" style="${corPct(s.pct)}">${pct(s.pct)}</td></tr>`).join('');
  $('mpiores').innerHTML=R.piores.map(l=>`<tr><td>${l.dia.slice(8)}/${l.dia.slice(5,7)}</td><td>${esc(l.num)}</td><td style="max-width:280px">${esc(l.item)}</td><td class="n">${brl(l.total)}</td><td class="n">${brl(l.custo)}</td><td class="n" style="${corPct(l.pct)}">${brl(l.sobra)}</td><td class="n" style="${corPct(l.pct)}">${pct(l.pct)}</td><td class="mut" style="font-size:12px;max-width:260px">${esc(l.fontes)}</td></tr>`).join('');
+ $('msemcusto').innerHTML=R.sem_custo&&R.sem_custo.length?R.sem_custo.map(l=>`<div style="padding:4px 0;border-bottom:1px solid var(--line)">${l.dia.slice(8)}/${l.dia.slice(5,7)} · pedido ${esc(l.num)} · ${esc(l.fontes)}</div>`).join(''):'Todos os pedidos têm custo.';
  const pg=R.pagar||{};$('mpagar').innerHTML=pg.erro?`<p class="mut">Não consegui ler: ${esc(pg.erro)}</p>`:(pg.meses&&pg.meses.length?`<table style="min-width:0"><tbody>${pg.meses.map(m=>`<tr><td>Vence em ${esc(m[0])}</td><td class="n">${brl(m[1])}</td></tr>`).join('')}<tr style="font-weight:700"><td>Total em aberto</td><td class="n">${brl(pg.total)}</td></tr></tbody></table><p class="mut">Só aparece o que está lançado em Contas a pagar no Bling (as parcelas 30/60/90 das notas).</p>`:'<p class="mut">Nenhuma conta a pagar em aberto no Bling.</p>');
  drawPat()}
 function patVal(P){return PAT.reduce((a,p)=>a+p[2]*(+P[p[0]]||0),0)}
@@ -2329,6 +2456,15 @@ async function lerFull(inp){
   $('pat_est_full').value=j.valor;drawPat();
   $('mfmsg').textContent=`${j.unidades} un. em ${j.skus} SKUs = ${brl(j.valor)}${j.sem_custo.length?' ('+j.sem_custo.length+' SKUs sem custo: '+j.sem_custo.slice(0,8).join(', ')+')':''}. Clique em Salvar patrimônio.`;
  }catch(e){$('mfmsg').textContent='Erro: '+e}inp.value=''}
+async function runMl(){await post('/api/dre/mlconf/run',{m:$('mmes').value});load()}
+function drawMl(){
+ const C=DM&&DM.mlconf;if(!C){$('mmlres').innerHTML='<p class="mut">Ainda não conferido neste mês.</p>';$('mltb').innerHTML='';$('mlfil').innerHTML='';$('mlcont').textContent='';return}
+ $('mmlres').innerHTML=`<div class="tiles" style="margin:0"><div class="tile"><span class="num" style="font-size:24px">${C.n}</span><span>Pedidos do ML conferidos</span></div><div class="tile ${C.a_mais?'bad':'ok'}"><span class="num" style="font-size:24px">${C.a_mais}</span><span>Com valor MAIOR no Bling que a venda</span></div><div class="tile ${C.dif?'bad':'ok'}"><span class="num" style="font-size:24px">${brl(C.dif)}</span><span>Faturado a mais no Bling</span></div><div class="tile ${C.imposto_a_mais?'bad':'ok'}"><span class="num" style="font-size:24px">${brl(C.imposto_a_mais)}</span><span>Imposto a mais (estimado)</span></div></div>
+ <p class="mut">${Object.entries(C.cont).map(([k,v])=>esc(k==='ok'?'Valor igual':k)+': <b>'+v+'</b>').join(' · ')} <span class="mut">(${esc(C.quando)} UTC)</span></p>`;
+ const sel=$('mlfil').value,mots=[...new Set(C.linhas.map(l=>l.motivo))];
+ $('mlfil').innerHTML='<option value="">Todas as diferenças</option>'+mots.map(m=>`<option>${esc(m)}</option>`).join('')+'<option value="__com">Só comissão diferente</option>';$('mlfil').value=sel;
+ const L=C.linhas.filter(l=>!sel||(sel==='__com'?Math.abs(l.com_b-l.com_ml)>0.5:l.motivo===sel)).sort((a,b)=>b.dif-a.dif);$('mlcont').textContent=L.length+' pedidos';
+ $('mltb').innerHTML=L.map(l=>`<tr><td>${l.dia.slice(8)}/${l.dia.slice(5,7)}</td><td>${esc(l.num)}<div class="mut" style="font-size:11px">${esc(l.nloja)}</div></td><td style="max-width:240px">${esc(l.titulo)}</td><td class="n">${brl(l.bling)}</td><td class="n">${brl(l.ml)}</td><td class="n">${brl(l.cheio)}</td><td class="n">${brl(l.frete_c)}</td><td class="n" style="${l.dif>0.05?'color:var(--bad);font-weight:600':''}">${brl(l.dif)}</td><td class="n" style="${Math.abs(l.com_b-l.com_ml)>0.5?'color:var(--warn);font-weight:600':''}">${brl(l.com_b)} / ${brl(l.com_ml)}</td><td>${l.motivo==='ok'?'<span class="tag warn">Só a comissão difere</span>':'<span class="tag '+(l.dif>0?'bad':'warn')+'">'+esc(l.motivo)+'</span>'}</td></tr>`).join('')||'<tr><td colspan="10" class="mut" style="padding:18px">Nenhuma diferença.</td></tr>'}
 async function runMes(){await post('/api/dre/mes/run',{m:$('mmes').value});load()}
 let lastLoad=0;
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)load()});
